@@ -1,7 +1,6 @@
 # %%
 import torch
 import torch.nn as nn
-import traceback
 from transformers import BartTokenizer, BartForConditionalGeneration
 from typing import List
 import numpy as np
@@ -27,66 +26,58 @@ class BARTScorer:
             path = 'models/bart.pth'
         self.model.load_state_dict(torch.load(path, map_location=self.device))
 
+    def _tokenize(self, texts):
+        encoded = self.tokenizer(
+            texts, max_length=self.max_length, truncation=True,
+            padding=True, return_tensors='pt'
+        )
+        return encoded['input_ids'].to(self.device), encoded['attention_mask'].to(self.device)
+
+    def _score_targets(self, encoder_outputs, src_mask, texts):
+        tgt_tokens, tgt_mask = self._tokenize(texts)
+        # Match BART's label shift without computing the reduced training loss.
+        decoder_ids = self.model.prepare_decoder_input_ids_from_labels(labels=tgt_tokens)
+        output = self.model(
+            encoder_outputs=encoder_outputs,
+            attention_mask=src_mask,
+            decoder_input_ids=decoder_ids,
+            use_cache=False
+        )
+        logits = output.logits.reshape(-1, self.model.config.vocab_size)
+        loss = self.loss_fct(self.lsm(logits), tgt_tokens.reshape(-1))
+        scores = -loss.view_as(tgt_tokens).sum(dim=1) / tgt_mask.sum(dim=1)
+        return scores.tolist()
+
+    @torch.no_grad()
+    def _score_references(self, srcs, references, batch_size):
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive.")
+        if any(len(column) != len(srcs) for column in references):
+            raise ValueError("Each source must have a corresponding target.")
+
+        scores = [[] for _ in references]
+        for start in range(0, len(srcs), batch_size):
+            batch = slice(start, start + batch_size)
+            src_tokens, src_mask = self._tokenize(srcs[batch])
+            # Only keep the current source batch while scoring its references.
+            encoded = self.model.get_encoder()(input_ids=src_tokens, attention_mask=src_mask)
+            for row, column in zip(scores, references):
+                row.extend(self._score_targets(encoded, src_mask, list(column[batch])))
+        return scores
+
     def score(self, srcs, tgts, batch_size=4):
-        """ Score a batch of examples """
-        score_list = []
-        for i in range(0, len(srcs), batch_size):
-            src_list = srcs[i: i + batch_size]
-            tgt_list = tgts[i: i + batch_size]
-            try:
-                with torch.no_grad():
-                    encoded_src = self.tokenizer(
-                        src_list,
-                        max_length=self.max_length,
-                        truncation=True,
-                        padding=True,
-                        return_tensors='pt'
-                    )
-                    encoded_tgt = self.tokenizer(
-                        tgt_list,
-                        max_length=self.max_length,
-                        truncation=True,
-                        padding=True,
-                        return_tensors='pt'
-                    )
-                    src_tokens = encoded_src['input_ids'].to(self.device)
-                    src_mask = encoded_src['attention_mask'].to(self.device)
-
-                    tgt_tokens = encoded_tgt['input_ids'].to(self.device)
-                    tgt_mask = encoded_tgt['attention_mask']
-                    tgt_len = tgt_mask.sum(dim=1).to(self.device)
-
-                    output = self.model(
-                        input_ids=src_tokens,
-                        attention_mask=src_mask,
-                        labels=tgt_tokens
-                    )
-                    logits = output.logits.view(-1, self.model.config.vocab_size)
-                    loss = self.loss_fct(self.lsm(logits), tgt_tokens.view(-1))
-                    loss = loss.view(tgt_tokens.shape[0], -1)
-                    loss = loss.sum(dim=1) / tgt_len
-                    curr_score_list = [-x.item() for x in loss]
-                    score_list += curr_score_list
-
-            except RuntimeError:
-                traceback.print_exc()
-                print(f'source: {src_list}')
-                print(f'target: {tgt_list}')
-                exit(0)
-        return score_list
+        """Score a batch of source-target pairs."""
+        return self._score_references(srcs, [tgts], batch_size)[0]
 
     def multi_ref_score(self, srcs, tgts: List[List[str]], agg="mean", batch_size=4):
-        # Assert we have the same number of references
-        ref_nums = [len(x) for x in tgts]
-        if len(set(ref_nums)) > 1:
-            raise Exception("You have different number of references per test sample.")
+        if len(srcs) != len(tgts):
+            raise ValueError("Each source must have a corresponding target.")
+        if len(tgts) == 0:
+            return []
+        if len(tgts[0]) == 0 or any(len(row) != len(tgts[0]) for row in tgts):
+            raise ValueError("Each source must have the same positive number of references.")
 
-        ref_num = len(tgts[0])
-        score_matrix = []
-        for i in range(ref_num):
-            curr_tgts = [x[i] for x in tgts]
-            scores = self.score(srcs, curr_tgts, batch_size)
-            score_matrix.append(scores)
+        score_matrix = self._score_references(srcs, list(zip(*tgts)), batch_size)
         if agg == "mean":
             score_list = np.mean(score_matrix, axis=0)
         elif agg == "max":
